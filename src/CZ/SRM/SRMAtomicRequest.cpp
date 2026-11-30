@@ -1,5 +1,6 @@
 #include <CZ/SRM/SRMAtomicRequest.h>
 #include <CZ/SRM/SRMDevice.h>
+#include <unistd.h>
 
 using namespace CZ;
 

@@ -27,6 +27,7 @@
 #include <drm_fourcc.h>
 #include <sys/eventfd.h>
 #include <poll.h>
+#include <unistd.h>
 
 using namespace CZ;
 

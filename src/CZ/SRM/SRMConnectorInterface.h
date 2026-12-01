@@ -94,6 +94,39 @@ namespace CZ
          * @param data      User-defined data passed to SRMConnector::initialize().
          */
         void (*uninitialized)(SRMConnector *connector, void *data);
+
+        /**
+         * @brief Notifies that a buffer set with SRMConnector::setScanout() is no longer being read.
+         *
+         * Called once per successful setScanout(), when the buffer left the screen (a later frame
+         * showing a different buffer was presented), or right away if it never reached it (its commit
+         * failed, the frame was discarded, the connector was uninitialized or its mode changed).
+         * The buffer can then be reused or released to its owner.
+         *
+         * @note Like @ref presented, it may be dispatched from any render thread of the same device.
+         *       Implementations must not block or re-enter SRM. May be nullptr.
+         *
+         * @param connector Pointer to the SRMConnector instance.
+         * @param id        SRMScanout::id of the released buffer.
+         * @param data      User-defined data passed to SRMConnector::initialize().
+         */
+        void (*scanoutReleased)(SRMConnector *connector, UInt64 id, void *data);
+
+        /**
+         * @brief Notifies that the commit presenting a buffer set with setScanout() failed.
+         *
+         * The buffer passed the atomic test, but the kernel rejected the real commit (the frame is
+         * @ref discarded and the buffer released right after). Callers should stop presenting that
+         * buffer directly (e.g. blacklist it) and repaint.
+         *
+         * @note May be dispatched from any render thread of the same device. May be nullptr.
+         *
+         * @param connector Pointer to the SRMConnector instance.
+         * @param id        SRMScanout::id of the buffer.
+         * @param error     The negative errno of the failed commit.
+         * @param data      User-defined data passed to SRMConnector::initialize().
+         */
+        void (*scanoutFailed)(SRMConnector *connector, UInt64 id, int error, void *data);
     };
 }
 

@@ -6,6 +6,8 @@
 #include <CZ/Core/CZWeak.h>
 #include <CZ/Core/CZPresentationTime.h>
 #include <CZ/skia/core/SkPoint.h>
+#include <CZ/skia/core/SkRect.h>
+#include <CZ/SRM/SRMScanout.h>
 #include <CZ/SRM/SRMPropertyBlob.h>
 #include <CZ/Ream/Ream.h>
 
@@ -13,6 +15,7 @@
 #include <condition_variable>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <memory>
 #include <semaphore>
 #include <thread>
@@ -46,10 +49,30 @@ public:
         Legacy
     };
 
+    // A buffer presented directly (SRMConnector::setScanout()), shared by the frames that present
+    // it (e.g. a cursor-only commit re-presents the current one)
+    struct ScanoutSlot
+    {
+        std::shared_ptr<RDRMFramebuffer> fb;
+        SkRect src; // Never empty (resolved from SRMScanout)
+        SkIRect dst;
+        UInt64 id;
+        bool released { false }; // scanoutReleased() already called
+    };
+
+    // The primary plane's SRC/CRTC rects
+    struct PlaneRect
+    {
+        SkRect src;
+        SkIRect dst;
+        bool operator==(const PlaneRect &other) const noexcept { return src == other.src && dst == other.dst; }
+    };
+
     struct Frame
     {
         SRMRenderer *rend;
         CZPresentationTime info;
+        std::shared_ptr<ScanoutSlot> scanout; // Null: a swapchain image
     };
 
     struct Swapchain
@@ -124,10 +147,36 @@ public:
     // never walks the queue while it is being modified.
     std::list<Frame>::iterator eraseFrame(std::list<Frame>::iterator it) noexcept;
 
-    void commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexcept;
+    // @scanout: the buffer presented directly by fb (null: a swapchain image)
+    void commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify, std::shared_ptr<ScanoutSlot> scanout = {}) noexcept;
 
     // Adds the current paint event to a "to be presented" frame queue
-    std::list<Frame>::iterator enqueueCurrentFrame(CZBitset<CZPresentationTime::Flags> flags) noexcept;
+    std::list<Frame>::iterator enqueueCurrentFrame(CZBitset<CZPresentationTime::Flags> flags, std::shared_ptr<ScanoutSlot> scanout) noexcept;
+
+    /* Direct scanout (SRMConnector::setScanout()) */
+
+    SRMScanoutResult checkScanout(const SRMScanout &scanout) const noexcept;
+    SRMScanoutResult setScanout(SRMScanout &&scanout) noexcept;
+
+    // Commits the buffer accepted by setScanout() in the paint callback that just returned
+    void presentScanout() noexcept;
+
+    // The rects presenting the whole mode, and the ones of @scanout (its empty rects resolved)
+    PlaneRect fullPrimaryRect() const noexcept;
+    PlaneRect scanoutRect(const SRMScanout &scanout) const noexcept;
+
+    // Calls scanoutReleased() once per slot. Call with device()->m_pageFlipMutex locked.
+    void releaseSlot(const std::shared_ptr<ScanoutSlot> &slot) noexcept;
+
+    // A flip showing @slot (null: a swapchain image) completed: releases the slots no longer shown.
+    // Call with device()->m_pageFlipMutex locked.
+    void slotPresented(const std::shared_ptr<ScanoutSlot> &slot) noexcept;
+
+    // Releases every slot (the primary plane no longer reads them, e.g. after a modeset)
+    void releaseAllSlots() noexcept;
+
+    // "#id WxH FORMAT MODIFIER", for logs
+    static std::string SlotString(const ScanoutSlot &slot) noexcept;
 
     bool rendRender() noexcept;
     bool rendUpdateMode() noexcept;
@@ -135,8 +184,9 @@ public:
     bool rendResume() noexcept;
 
     // Appends AtomicChange flags to req
-    void atomicReqAppendChanges(std::shared_ptr<SRMAtomicRequest> req, std::shared_ptr<RDRMFramebuffer> fb) noexcept;
-    void atomicReqAppendPrimaryPlane(std::shared_ptr<SRMAtomicRequest> req, std::shared_ptr<RDRMFramebuffer> fb) noexcept;
+    // @rect: if not null, the primary plane's SRC/CRTC rects are set too
+    void atomicReqAppendChanges(std::shared_ptr<SRMAtomicRequest> req, std::shared_ptr<RDRMFramebuffer> fb, const PlaneRect *rect = nullptr) noexcept;
+    void atomicReqAppendPrimaryPlane(std::shared_ptr<SRMAtomicRequest> req, std::shared_ptr<RDRMFramebuffer> fb, const PlaneRect *rect = nullptr) noexcept;
     void atomicReqAppendDisable(std::shared_ptr<SRMAtomicRequest> req) noexcept;
 
     void logInfo() noexcept;
@@ -150,6 +200,7 @@ public:
     CZLogger log;
     CZLogger logAtomic;
     CZLogger logLegacy;
+    CZLogger logScanout; // Direct scanout: transitions and refusals (debug), every frame (trace)
 
     Strategy strategy;
 
@@ -193,9 +244,17 @@ public:
     std::recursive_mutex propsMutex; // Protect stuff like cursor and gamma updates
     std::unique_ptr<SkRegion> m_damage;
     RFormat m_currentFormat {};
-    std::shared_ptr<RImage> m_userScanoutBuffers[2] {};
-
     std::shared_ptr<RDRMFramebuffer> currentFb; // Currently being presented
+
+    /* Direct scanout. The slots are accessed under device()->m_pageFlipMutex (flips may be
+     * dispatched by any render thread of the device). */
+    std::shared_ptr<ScanoutSlot> m_pendingScanout; // Accepted by setScanout() in the current paint
+    CZSpFd m_pendingScanoutFence;
+    std::shared_ptr<ScanoutSlot> m_currentSlot; // Presented by currentFb (null: a swapchain image)
+    std::shared_ptr<ScanoutSlot> m_onScreenSlot; // Shown by the last completed flip
+    std::vector<std::shared_ptr<ScanoutSlot>> m_limboSlots; // Of frames whose flip event was lost: released by the next flip
+    std::optional<PlaneRect> m_primaryRect; // Last committed (nullopt: unknown, set on the next commit)
+    bool m_swapchainStale { false }; // The screen showed scanout buffers: the swapchain images' age is reset
 
     const SRMConnectorInterface *iface;
     void *ifaceData;

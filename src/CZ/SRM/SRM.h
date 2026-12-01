@@ -20,6 +20,7 @@ namespace CZ
     class SRMLease;
 
     struct SRMConnectorInterface;
+    struct SRMScanout;
 };
 
 #endif // SRMTYPES_H

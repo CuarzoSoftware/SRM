@@ -65,8 +65,8 @@ Where N can be 2 = Double or 3 = Triple buffering.
 
 ## Direct Scanout
 
-Scanning out custom buffers is allowed by default (see `srmConnectorSetCustomScanoutBuffer()`). This allows, for example, compositors to directly present fullscreen application windows without needing to render them using OpenGL.
+Presenting buffers directly on the primary plane is allowed by default (see `SRMConnector::setScanout()`). This allows, for example, compositors to present fullscreen application windows without copying them.
 
 To disable it, set:
 
-**SRM_DISABLE_CUSTOM_SCANOUT**=1 (default = 0)
+**CZ_SRM_DISABLE_DIRECT_SCANOUT**=1 (default = 0)

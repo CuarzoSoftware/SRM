@@ -613,6 +613,22 @@ bool SRMConnector::enableVSync(bool enabled) noexcept
     return true;
 }
 
+SRMScanoutResult SRMConnector::setScanout(SRMScanout &&scanout) noexcept
+{
+    if (!m_rend)
+        return SRMScanoutResult::Uninitialized;
+
+    return m_rend->setScanout(std::move(scanout));
+}
+
+SRMScanoutResult SRMConnector::checkScanout(const SRMScanout &scanout) const noexcept
+{
+    if (!m_rend)
+        return SRMScanoutResult::Uninitialized;
+
+    return m_rend->checkScanout(scanout);
+}
+
 UInt64 SRMConnector::paintEventId() const noexcept
 {
     return m_rend ? m_rend->paintEventId : 0;

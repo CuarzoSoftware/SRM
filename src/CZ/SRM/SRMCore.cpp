@@ -117,7 +117,7 @@ bool SRMCore::init() noexcept
     setenv("CZ_SRM_FORCE_LEGACY_CURSOR",           "0", 0);
     setenv("CZ_SRM_FORCE_GL_ALLOCATION",           "0", 0);
     setenv("CZ_SRM_ENABLE_WRITEBACK_CONNECTORS",   "0", 0);
-    setenv("CZ_SRM_DISABLE_CUSTOM_SCANOUT",        "0", 0);
+    setenv("CZ_SRM_DISABLE_DIRECT_SCANOUT",        "0", 0);
     setenv("CZ_SRM_DISABLE_CURSOR",                "0", 0);
     setenv("CZ_SRM_NVIDIA_CURSOR",                 "1", 0);
     setenv("CZ_SRM_IN_FENCE_FD",                   "1", 0);

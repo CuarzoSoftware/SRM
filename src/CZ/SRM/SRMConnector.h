@@ -2,6 +2,7 @@
 #define SRMCONNECTOR_H
 
 #include <CZ/SRM/SRMConnectorInterface.h>
+#include <CZ/SRM/SRMScanout.h>
 #include <CZ/SRM/SRMRenderer.h>
 #include <CZ/SRM/SRMObject.h>
 #include <CZ/SRM/SRMLog.h>
@@ -390,25 +391,44 @@ public:
     RContentType contentType() const noexcept { return m_contentType; }
 
     /**
-     * @brief Sets a custom scanout buffer for the primary plane.
+     * @brief Presents a buffer directly on the primary plane this frame (direct scanout).
      *
-     * This function allows you to set a custom scanout buffer for the primary plane only during a single frame.
-     * It must called within a `paintGL()` event. Calling it outside a `paintGL()` will result in an error.
+     * Must be called from the paint callback. Instead of currentImage(), the next commit presents
+     * @p scanout.fb, e.g. a fullscreen client buffer, with no copy. Nothing needs to be painted:
+     * currentImage() isn't presented, and the swapchain doesn't advance.
      *
-     * If successfully set, the current buffer index is not updated, and no OpenGL rendering operations should be performed within the `paintGL()` event.
-     * If not set again in subsequent frames, the connector's framebuffers are restored, and the current buffer index continues to be updated as usual.
+     * Before accepting it, the configuration is checked (checkScanout()) and tested with an atomic
+     * test commit including the other pending changes (cursor, gamma, content type). If it returns
+     * anything but SRMScanoutResult::Ok, nothing changes: paint currentImage() as usual.
      *
-     * @note The size of the buffer must match the dimensions of the current connector's mode.
+     * It only applies to the current frame: call it again in later paint callbacks to keep
+     * presenting buffers directly. Calling it again in the same paint callback replaces the buffer.
      *
-     * If successfully set, the internal reference counter of the buffer is increased, ensuring it remains scannable for at least the given frame
-     * even if it is destroyed.
+     * Once accepted, SRMConnectorInterface::scanoutReleased() is called exactly once with
+     * @p scanout.id, when the buffer is no longer being read (see its documentation). Until then, the
+     * buffer must not be modified. If the real commit fails, SRMConnectorInterface::scanoutFailed()
+     * is called first, and the frame is discarded.
      *
-     * @note If `SRM_DISABLE_CUSTOM_SCANOUT` is set to 1, this function always return 0.
+     * After presenting buffers directly, the age of the swapchain images is reset (imageAge() 0):
+     * the next painted frame must be fully repainted.
      *
-     * @param image The image to scan, or `nullptr` to restore the default connector framebuffers.
-     * @return 1 if the custom buffer will be scanned, 0 otherwise.
+     * @note Only supported with the atomic API (see SRMScanoutResult::LegacyAPI), and disabled with
+     *       `CZ_SRM_DISABLE_DIRECT_SCANOUT=1`.
+     *
+     * @param scanout The buffer to present. Its in-fence is consumed only if accepted.
+     * @return SRMScanoutResult::Ok if the buffer will be presented.
      */
-    bool setCustomScanoutImage(std::shared_ptr<RImage> image) noexcept;
+    SRMScanoutResult setScanout(SRMScanout &&scanout) noexcept;
+
+    /**
+     * @brief Checks whether a buffer could be presented directly, without any ioctl.
+     *
+     * Checks everything setScanout() does except the atomic test commit: the device, the API,
+     * the primary plane's formats and the size. Can be called from any thread.
+     *
+     * @return SRMScanoutResult::Ok if setScanout() would attempt a test commit.
+     */
+    SRMScanoutResult checkScanout(const SRMScanout &scanout) const noexcept;
 
     /**
      * @brief Checks if the connector is not intended for desktop usage.

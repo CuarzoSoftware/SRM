@@ -27,6 +27,7 @@
 #include <drm_fourcc.h>
 #include <sys/eventfd.h>
 #include <poll.h>
+#include <format>
 #include <unistd.h>
 
 using namespace CZ;
@@ -80,6 +81,7 @@ SRMRenderer::SRMRenderer(SRMConnector *connector, const SRMConnectorInterface *i
     log = conn->log.newWithContext("REND");
     logAtomic = log.newWithContext("ATOMIC");
     logLegacy = log.newWithContext("LEGACY");
+    logScanout = log.newWithContext("SCANOUT");
 
     /* Wakes this renderer when a peer dispatches its flip completion (see
      * waitPendingPageFlip()). If it can't be created, poll() simply ignores
@@ -247,9 +249,28 @@ bool SRMRenderer::startRenderThread() noexcept
             if (pendingRepaint)
             {
                 pendingRepaint = false;
+
+                // The screen showed buffers presented directly: the swapchain images don't hold
+                // the previous frames anymore, each one must be fully repainted (age 0). The index
+                // isn't reset: the image shown before the scanout may still be on screen.
+                if (m_swapchainStale)
+                {
+                    m_swapchainStale = false;
+                    swapchain.frame = swapchain.age = 0;
+                }
+
                 rendering = true;
                 rendRender();
                 rendering = false;
+
+                // A buffer accepted by setScanout(): presented instead of the swapchain image,
+                // which wasn't used (the swapchain doesn't advance)
+                if (m_pendingScanout)
+                {
+                    presentScanout();
+                    continue;
+                }
+
                 flipPage();
                 swapchain.advanceAge();
                 continue;
@@ -257,7 +278,7 @@ bool SRMRenderer::startRenderThread() noexcept
             // Only updates the cursor, gamma, etc
             else if (atomicChanges && currentFb)
             {
-                commit(currentFb, false);
+                commit(currentFb, false, m_currentSlot);
             }
 
 
@@ -329,15 +350,21 @@ void SRMRenderer::unit() noexcept
 
     if (device()->clientCaps().Atomic)
     {
+        // Blocking if a buffer presented directly may be on screen: it's released right after
+        const bool readingScanout { m_onScreenSlot || m_currentSlot || !m_limboSlots.empty() || !frameQueue.empty() };
         auto req { SRMAtomicRequest::Make(device()) };
         atomicReqAppendDisable(req);
-        req->commit(DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_NONBLOCK, nullptr, false);
+        req->commit(DRM_MODE_ATOMIC_ALLOW_MODESET | (readingScanout ? 0 : DRM_MODE_ATOMIC_NONBLOCK), nullptr, false);
     }
     else
     {
         drmModeConnectorSetProperty(device()->fd(), conn->m_id, conn->m_propIDs.DPMS, DRM_MODE_DPMS_OFF);
         drmModeSetCrtc(device()->fd(), crtc->id(), 0, 0, 0, NULL, 0, NULL);
     }
+
+    // Disabled: nothing is read anymore (also those of frames whose flip events never arrived)
+    currentFb.reset();
+    releaseAllSlots();
 
     unitPromise.value().set_value(true);
 }
@@ -386,6 +413,12 @@ bool SRMRenderer::applyCrtcMode() noexcept
         req->addProperty(crtc->id(), crtc->m_propIDs.ACTIVE, 1);
         req->commit(DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr, true);
 
+        // The plane no longer shows a buffer presented directly (on failure its state is unknown:
+        // the rects are sent again by the next commit)
+        m_primaryRect.reset();
+        currentFb.reset();
+        releaseAllSlots();
+
         if (ret)
         {
             if (cursorAPI == CursorAPI::Atomic)
@@ -397,6 +430,8 @@ bool SRMRenderer::applyCrtcMode() noexcept
         else
         {
             atomicChanges = 0;
+            currentFb = swapchain.fb();
+            m_primaryRect = fullPrimaryRect();
         }
     }
     else
@@ -419,6 +454,8 @@ bool SRMRenderer::applyCrtcMode() noexcept
             logLegacy(CZError, CZLN, "Failed to set CRTC mode. DRM Error: {}", strerror(-ret));
             return false;
         }
+
+        currentFb = swapchain.fb();
     }
 
     return true;
@@ -852,12 +889,22 @@ void SRMRenderer::PageFlipHandler(Int32 fd, UInt32 seq, UInt32 sec, UInt32 usec,
         CZ_UNUSED(written);
     }
 
+    // The buffer now on screen (null: a swapchain image). Copied: the frame is erased below.
+    const auto shownSlot { frame->scanout };
+
     for (auto it = rend->frameQueue.begin(); it != rend->frameQueue.end();)
     {
         if ((*it).info.paintEventId != frame->info.paintEventId)
         {
             if ((*it).info.flags != 0)
                 rend->iface->discarded(rend->conn, (*it).info.paintEventId, frame->rend->ifaceData);
+
+            // Superseded before its own event: not on screen anymore
+            if ((*it).scanout && (*it).scanout != shownSlot)
+            {
+                rend->logScanout(CZTrace, "{} superseded before its flip event", SlotString(*(*it).scanout));
+                rend->releaseSlot((*it).scanout);
+            }
 
             it = rend->eraseFrame(it);
         }
@@ -886,6 +933,11 @@ void SRMRenderer::PageFlipHandler(Int32 fd, UInt32 seq, UInt32 sec, UInt32 usec,
             break;
         }
     }
+
+    if (shownSlot && shownSlot != rend->m_onScreenSlot)
+        rend->logScanout(CZTrace, "Presented {} (seq {})", SlotString(*shownSlot), seq);
+
+    rend->slotPresented(shownSlot);
 }
 
 void SRMRenderer::waitForRepaintRequest() noexcept
@@ -955,6 +1007,13 @@ bool SRMRenderer::waitPendingPageFlip(int iterLimit) noexcept
                 if (frame.info.flags.get() != 0)
                     iface->discarded(conn, frame.info.paintEventId, ifaceData);
 
+                // Its buffer may be on screen or not: released by the next completed flip
+                if (frame.scanout && frame.scanout != m_onScreenSlot)
+                {
+                    logScanout(CZDebug, "{}: flip event lost, released by the next flip", SlotString(*frame.scanout));
+                    m_limboSlots.emplace_back(frame.scanout);
+                }
+
                 device()->m_armedFrames.erase(&frame);
                 frameQueue.pop_back();
             }
@@ -982,7 +1041,7 @@ bool SRMRenderer::waitPendingPageFlip(int iterLimit) noexcept
     return true;
 }
 
-void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexcept
+void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify, std::shared_ptr<ScanoutSlot> scanout) noexcept
 {
     assert(fb);
 
@@ -991,11 +1050,19 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexc
     if (pendingPageFlip || swapchain.n == 1 || swapchain.n > 2)
         waitPendingPageFlip(-1);
 
+    // Presented directly: reported as zero-copy
+    const CZBitset<CZPresentationTime::Flags> zeroCopy { scanout ? CZPresentationTime::ZeroCopy : 0 };
+
     if (device()->clientCaps().Atomic)
     {
         const std::lock_guard<std::recursive_mutex> lock { propsMutex };
 
-        const bool asyncFlip { !currentVSync && atomicChanges.get() == 0 && !primaryPlane->m_syncOnlyModifiers.contains(fb->modifier()) };
+        // The primary plane's rects are only sent when they change (async flips only accept FB_ID changes)
+        const PlaneRect rect { scanout ? PlaneRect { scanout->src, scanout->dst } : fullPrimaryRect() };
+        const bool rectChanged { !m_primaryRect || *m_primaryRect != rect };
+        const PlaneRect *rectProps { rectChanged ? &rect : nullptr };
+
+        const bool asyncFlip { !currentVSync && atomicChanges.get() == 0 && !rectChanged && !primaryPlane->m_syncOnlyModifiers.contains(fb->modifier()) };
 
         // DRM_MODE_PAGE_FLIP_ASYNC only accepts changing the fb of the primary plane
         if (asyncFlip)
@@ -1008,7 +1075,7 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexc
             // so a completion can only clear the flag of a flip that was
             // actually committed: the flag can never be left stuck armed.
             const std::lock_guard<std::recursive_mutex> lock { device()->m_pageFlipMutex };
-            auto frame { enqueueCurrentFrame(notify ? CZPresentationTime::HWClock | CZPresentationTime::HWCompletion : 0) };
+            auto frame { enqueueCurrentFrame(notify ? CZPresentationTime::HWClock | CZPresentationTime::HWCompletion | zeroCopy : 0, scanout) };
             pendingPageFlip.store(true);
             ret = req->commit(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC | DRM_MODE_ATOMIC_NONBLOCK, &(*frame), false);
 
@@ -1031,11 +1098,11 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexc
         if (!asyncFlip || ret)
         {
             auto req { SRMAtomicRequest::Make(device()) };
-            atomicReqAppendChanges(req, fb);
+            atomicReqAppendChanges(req, fb, rectProps);
             const auto prevCursorIndex { cursorI };
 
             const std::lock_guard<std::recursive_mutex> lock { device()->m_pageFlipMutex };
-            auto frame { enqueueCurrentFrame(notify ? CZPresentationTime::HWClock | CZPresentationTime::HWCompletion | CZPresentationTime::VSync : 0) };
+            auto frame { enqueueCurrentFrame(notify ? CZPresentationTime::HWClock | CZPresentationTime::HWCompletion | CZPresentationTime::VSync | zeroCopy : 0, scanout) };
             pendingPageFlip.store(true);
             ret = req->commit(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK, &(*frame), false);
 
@@ -1051,7 +1118,12 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexc
                 logAtomic(CZTrace, CZLN, "Failed to page flip. DRM Error: {}", strerror(-ret));
             }
             else
+            {
                 atomicChanges = 0;
+
+                if (rectChanged)
+                    m_primaryRect = rect;
+            }
         }
     }
     else
@@ -1062,7 +1134,7 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexc
         if (asyncFlip)
         {
             const std::lock_guard<std::recursive_mutex> lock { device()->m_pageFlipMutex };
-            auto frame { enqueueCurrentFrame(notify ? CZPresentationTime::HWClock | CZPresentationTime::HWCompletion : 0) };
+            auto frame { enqueueCurrentFrame(notify ? CZPresentationTime::HWClock | CZPresentationTime::HWCompletion | zeroCopy : 0, scanout) };
             pendingPageFlip.store(true);
             ret = drmModePageFlip(device()->fd(), crtc->id(), primaryPlaneFb, DRM_MODE_PAGE_FLIP_ASYNC | DRM_MODE_PAGE_FLIP_EVENT, &(*frame));
 
@@ -1084,7 +1156,7 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexc
         if (!asyncFlip || ret)
         {
             const std::lock_guard<std::recursive_mutex> lock { device()->m_pageFlipMutex };
-            auto frame { enqueueCurrentFrame(notify ? CZPresentationTime::HWClock | CZPresentationTime::HWCompletion | CZPresentationTime::VSync : 0) };
+            auto frame { enqueueCurrentFrame(notify ? CZPresentationTime::HWClock | CZPresentationTime::HWCompletion | CZPresentationTime::VSync | zeroCopy : 0, scanout) };
             pendingPageFlip.store(true);
             ret = drmModePageFlip(device()->fd(), crtc->id(), primaryPlaneFb, DRM_MODE_PAGE_FLIP_EVENT, &(*frame));
 
@@ -1099,14 +1171,41 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexc
         }
     }
 
+    // The kernel doesn't own the in-fence: closed once every attempt is done (an async flip
+    // falling back to a sync one needs it too)
+    inFence.reset(-1);
+
     if (ret)
     {
         if (notify)
             iface->discarded(conn, paintEventId, ifaceData);
+
+        // A new buffer presented directly that never reached the screen
+        if (scanout && scanout != m_currentSlot)
+        {
+            // Busy (a previous commit still in progress) says nothing about the buffer: not reported
+            // as failed (callers blacklist those), only discarded and released
+            const bool transient { ret == -EBUSY || ret == -EAGAIN || ret == -EINTR };
+            logScanout(transient ? CZDebug : CZWarning, "Commit of {} failed: {} (frame discarded{})",
+                       SlotString(*scanout), strerror(-ret), transient ? ", transient" : "");
+
+            if (!transient && iface->scanoutFailed)
+                iface->scanoutFailed(conn, scanout->id, ret, ifaceData);
+
+            const std::lock_guard<std::recursive_mutex> lock { device()->m_pageFlipMutex };
+            releaseSlot(scanout);
+        }
     }
     else
     {
+        if (scanout && scanout != m_currentSlot)
+            logScanout(CZTrace, "Committed {} (paint event {})", SlotString(*scanout), paintEventId);
+
         currentFb = fb;
+        m_currentSlot = scanout;
+
+        if (scanout)
+            m_swapchainStale = true;
     }
 
     if (swapchain.n == 2 || firstPageFlip)
@@ -1116,14 +1215,236 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify) noexc
     }
 }
 
-std::list<SRMRenderer::Frame>::iterator SRMRenderer::enqueueCurrentFrame(CZBitset<CZPresentationTime::Flags> flags) noexcept
+std::list<SRMRenderer::Frame>::iterator SRMRenderer::enqueueCurrentFrame(CZBitset<CZPresentationTime::Flags> flags, std::shared_ptr<ScanoutSlot> scanout) noexcept
 {
     const std::lock_guard<std::recursive_mutex> lock { device()->m_pageFlipMutex };
-    frameQueue.emplace_back(Frame{.rend = this, .info = {}});
+    frameQueue.emplace_back(Frame{.rend = this, .info = {}, .scanout = std::move(scanout)});
     frameQueue.back().info.flags = flags;
     frameQueue.back().info.paintEventId = paintEventId;
     device()->m_armedFrames.insert(&frameQueue.back());
     return std::prev(frameQueue.end());
+}
+
+/* Direct scanout */
+
+SRMRenderer::PlaneRect SRMRenderer::fullPrimaryRect() const noexcept
+{
+    const auto &mode { conn->currentMode()->info() };
+    return PlaneRect {
+        .src = SkRect::MakeWH(mode.hdisplay, mode.vdisplay),
+        .dst = SkIRect::MakeWH(mode.hdisplay, mode.vdisplay) };
+}
+
+SRMRenderer::PlaneRect SRMRenderer::scanoutRect(const SRMScanout &scanout) const noexcept
+{
+    const auto &mode { conn->currentMode()->info() };
+    return PlaneRect {
+        .src = scanout.src.isEmpty() ? SkRect::Make(scanout.fb->size()) : scanout.src,
+        .dst = scanout.dst.isEmpty() ? SkIRect::MakeWH(mode.hdisplay, mode.vdisplay) : scanout.dst };
+}
+
+SRMScanoutResult SRMRenderer::checkScanout(const SRMScanout &scanout) const noexcept
+{
+    if (device()->core()->m_disableScanout)
+        return SRMScanoutResult::Disabled;
+
+    if (!device()->clientCaps().Atomic)
+        return SRMScanoutResult::LegacyAPI;
+
+    if (!scanout.fb)
+        return SRMScanoutResult::NoFramebuffer;
+
+    if (scanout.fb->device() != device()->reamDevice())
+        return SRMScanoutResult::WrongDevice;
+
+    const auto &formats { primaryPlane->formats() };
+
+    if (scanout.fb->hasModifier())
+    {
+        if (!formats.has(scanout.fb->format(), scanout.fb->modifier()))
+            return SRMScanoutResult::FormatUnsupported;
+    }
+    // Implicit modifier: the driver picks the layout, only the format can be checked
+    else if (formats.formats().find(scanout.fb->format()) == formats.formats().end())
+        return SRMScanoutResult::FormatUnsupported;
+
+    const auto *mode { conn->currentMode() };
+
+    if (!mode)
+        return SRMScanoutResult::Uninitialized;
+
+    if (scanout.src.isEmpty() && scanout.dst.isEmpty()
+        && (scanout.fb->size().width() != mode->info().hdisplay || scanout.fb->size().height() != mode->info().vdisplay))
+        return SRMScanoutResult::SizeMismatch;
+
+    return SRMScanoutResult::Ok;
+}
+
+SRMScanoutResult SRMRenderer::setScanout(SRMScanout &&scanout) noexcept
+{
+    if (std::this_thread::get_id() != threadId || !rendering)
+    {
+        logScanout(CZDebug, CZLN, "Refused: setScanout() called outside the paint callback");
+        return SRMScanoutResult::NotInPaint;
+    }
+
+    const auto check { checkScanout(scanout) };
+
+    if (check != SRMScanoutResult::Ok)
+    {
+        if (scanout.fb)
+            logScanout(CZDebug, "Refused #{} {}x{} {} {}: {}", scanout.id, scanout.fb->size().width(), scanout.fb->size().height(),
+                       RDRMFormat::FormatName(scanout.fb->format()), RDRMFormat::ModifierName(scanout.fb->modifier()),
+                       SRMScanoutResultString(check));
+        else
+            logScanout(CZDebug, "Refused #{}: {}", scanout.id, SRMScanoutResultString(check));
+        return check;
+    }
+
+    // Without IN_FENCE_FD the kernel can't wait for the buffer to be ready: only if it already is
+    if (scanout.inFence.get() >= 0 && !(device()->core()->m_inFenceFd && primaryPlane->m_propIDs.IN_FENCE_FD))
+    {
+        pollfd pfd { .fd = scanout.inFence.get(), .events = POLLIN, .revents = 0 };
+
+        if (poll(&pfd, 1, 0) != 1)
+        {
+            logScanout(CZDebug, "Refused #{}: FenceNotSignaled (no IN_FENCE_FD to wait for it)", scanout.id);
+            return SRMScanoutResult::FenceNotSignaled;
+        }
+    }
+
+    // Test the commit presentScanout() would do, with the other pending changes (cursor, gamma...)
+    const PlaneRect rect { scanoutRect(scanout) };
+
+    {
+        const std::lock_guard<std::recursive_mutex> lock { propsMutex };
+        const bool rectChanged { !m_primaryRect || *m_primaryRect != rect };
+        auto req { SRMAtomicRequest::Make(device()) };
+        const auto prevCursorIndex { cursorI };
+        atomicReqAppendChanges(req, nullptr);
+        cursorI = prevCursorIndex; // Only advanced by real commits
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.FB_ID, scanout.fb->id());
+
+        if (rectChanged)
+        {
+            const auto fixed = [](SkScalar v) -> UInt64 { return static_cast<UInt64>(v * 65536.f + 0.5f); };
+            req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.SRC_X, fixed(rect.src.x()));
+            req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.SRC_Y, fixed(rect.src.y()));
+            req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.SRC_W, fixed(rect.src.width()));
+            req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.SRC_H, fixed(rect.src.height()));
+            req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_X, static_cast<UInt64>(rect.dst.x()));
+            req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_Y, static_cast<UInt64>(rect.dst.y()));
+            req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_W, static_cast<UInt64>(rect.dst.width()));
+            req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_H, static_cast<UInt64>(rect.dst.height()));
+        }
+
+        const int ret { req->commit(DRM_MODE_ATOMIC_TEST_ONLY, nullptr, false) };
+
+        if (ret)
+        {
+            logScanout(CZDebug, "Refused #{} {}x{} {} {}: TestFailed ({}){}", scanout.id,
+                       scanout.fb->size().width(), scanout.fb->size().height(),
+                       RDRMFormat::FormatName(scanout.fb->format()), RDRMFormat::ModifierName(scanout.fb->modifier()),
+                       strerror(-ret), rectChanged ? ", with SRC/CRTC rects" : "");
+            return SRMScanoutResult::TestFailed;
+        }
+    }
+
+    // Replaces a buffer accepted earlier in this paint: it won't be presented
+    if (m_pendingScanout)
+    {
+        const std::lock_guard<std::recursive_mutex> lock { device()->m_pageFlipMutex };
+        releaseSlot(m_pendingScanout);
+    }
+
+    m_pendingScanout = std::make_shared<ScanoutSlot>(ScanoutSlot {
+        .fb = std::move(scanout.fb),
+        .src = rect.src,
+        .dst = rect.dst,
+        .id = scanout.id });
+    m_pendingScanoutFence = std::move(scanout.inFence);
+    logScanout(CZTrace, "Accepted {}{}", SlotString(*m_pendingScanout), m_pendingScanoutFence.get() >= 0 ? " (with in-fence)" : "");
+    return SRMScanoutResult::Ok;
+}
+
+void SRMRenderer::presentScanout() noexcept
+{
+    auto slot { std::move(m_pendingScanout) };
+    m_pendingScanout.reset();
+
+    // The kernel waits for it before reading the buffer. Without IN_FENCE_FD (or if disabled), the
+    // buffer's implicit fences are the only sync.
+    if (device()->core()->m_inFenceFd && primaryPlane->m_propIDs.IN_FENCE_FD)
+        inFence = std::move(m_pendingScanoutFence);
+    else
+        m_pendingScanoutFence.reset(-1);
+
+    commit(slot->fb, true, slot);
+}
+
+void SRMRenderer::releaseSlot(const std::shared_ptr<ScanoutSlot> &slot) noexcept
+{
+    if (!slot || slot->released)
+        return;
+
+    slot->released = true;
+    logScanout(CZTrace, "Released {}", SlotString(*slot));
+
+    if (iface->scanoutReleased)
+        iface->scanoutReleased(conn, slot->id, ifaceData);
+}
+
+std::string SRMRenderer::SlotString(const ScanoutSlot &slot) noexcept
+{
+    if (!slot.fb)
+        return std::format("#{}", slot.id);
+
+    return std::format("#{} {}x{} {} {}", slot.id, slot.fb->size().width(), slot.fb->size().height(),
+                       RDRMFormat::FormatName(slot.fb->format()), RDRMFormat::ModifierName(slot.fb->modifier()));
+}
+
+void SRMRenderer::slotPresented(const std::shared_ptr<ScanoutSlot> &slot) noexcept
+{
+    if (slot != m_onScreenSlot)
+    {
+        if (slot && !m_onScreenSlot)
+            logScanout(CZDebug, "Presenting client buffers directly ({})", SlotString(*slot));
+        else if (!slot && m_onScreenSlot)
+            logScanout(CZDebug, "Back to composited frames");
+
+        releaseSlot(m_onScreenSlot);
+        m_onScreenSlot = slot;
+    }
+
+    // Frames whose flip events were lost: superseded by this one
+    for (auto &limbo : m_limboSlots)
+        if (limbo != slot)
+            releaseSlot(limbo);
+
+    m_limboSlots.clear();
+}
+
+void SRMRenderer::releaseAllSlots() noexcept
+{
+    const std::lock_guard<std::recursive_mutex> lock { device()->m_pageFlipMutex };
+
+    if (m_onScreenSlot || m_currentSlot || m_pendingScanout || !m_limboSlots.empty())
+        logScanout(CZDebug, "Releasing every buffer presented directly (modeset or uninitialized)");
+
+    for (auto &frame : frameQueue)
+        releaseSlot(frame.scanout);
+
+    for (auto &limbo : m_limboSlots)
+        releaseSlot(limbo);
+
+    releaseSlot(m_onScreenSlot);
+    releaseSlot(m_currentSlot);
+    releaseSlot(m_pendingScanout);
+    m_limboSlots.clear();
+    m_onScreenSlot.reset();
+    m_currentSlot.reset();
+    m_pendingScanout.reset();
+    m_pendingScanoutFence.reset(-1);
 }
 
 bool SRMRenderer::rendRender() noexcept
@@ -1151,10 +1472,10 @@ bool SRMRenderer::rendResume() noexcept
     return false;
 }
 
-void SRMRenderer::atomicReqAppendChanges(std::shared_ptr<SRMAtomicRequest> req, std::shared_ptr<RDRMFramebuffer> fb) noexcept
+void SRMRenderer::atomicReqAppendChanges(std::shared_ptr<SRMAtomicRequest> req, std::shared_ptr<RDRMFramebuffer> fb, const PlaneRect *rect) noexcept
 {
     if (fb)
-        atomicReqAppendPrimaryPlane(req, fb);
+        atomicReqAppendPrimaryPlane(req, fb, rect);
 
     if (atomicChanges.has(CHContentType))
         req->addProperty(conn->id(), conn->m_propIDs.content_type, static_cast<UInt64>(conn->contentType()));
@@ -1216,17 +1537,29 @@ void SRMRenderer::atomicReqAppendChanges(std::shared_ptr<SRMAtomicRequest> req, 
     } 
 }
 
-void SRMRenderer::atomicReqAppendPrimaryPlane(std::shared_ptr<SRMAtomicRequest> req, std::shared_ptr<RDRMFramebuffer> fb) noexcept
+void SRMRenderer::atomicReqAppendPrimaryPlane(std::shared_ptr<SRMAtomicRequest> req, std::shared_ptr<RDRMFramebuffer> fb, const PlaneRect *rect) noexcept
 {
     // Note: Both fb and crtc must be set or neither
     req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.FB_ID, fb ? fb->id() : 0);
 
+    // The kernel only uses the fd to access the dma fence, it doesn't own it: inFence is closed by
+    // commit() once every attempt is done (an async flip may fall back to a sync one)
     if (primaryPlane->m_propIDs.IN_FENCE_FD)
        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.IN_FENCE_FD, inFence.get());
 
-    // Apparently the kernel only uses the fd to access a dma fence but doesn't own it
-    // so by attaching it here, it will be closed after the commit, when the request is destroyed
-    req->attachFd(inFence.release());
+    if (rect)
+    {
+        // SRC_* in 16.16 fixed point
+        const auto fixed = [](SkScalar v) -> UInt64 { return static_cast<UInt64>(v * 65536.f + 0.5f); };
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.SRC_X, fixed(rect->src.x()));
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.SRC_Y, fixed(rect->src.y()));
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.SRC_W, fixed(rect->src.width()));
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.SRC_H, fixed(rect->src.height()));
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_X, static_cast<UInt64>(rect->dst.x()));
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_Y, static_cast<UInt64>(rect->dst.y()));
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_W, static_cast<UInt64>(rect->dst.width()));
+        req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_H, static_cast<UInt64>(rect->dst.height()));
+    }
 }
 
 void SRMRenderer::atomicReqAppendDisable(std::shared_ptr<SRMAtomicRequest> req) noexcept

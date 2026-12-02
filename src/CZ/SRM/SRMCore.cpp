@@ -2,6 +2,7 @@
 #include <CZ/SRM/SRMCrtc.h>
 #include <CZ/SRM/SRMConnector.h>
 #include <CZ/SRM/SRMCore.h>
+#include <filesystem>
 #include <CZ/SRM/SRMLog.h>
 #include <CZ/SRM/SRMDevice.h>
 #include <CZ/Ream/RCore.h>
@@ -330,13 +331,36 @@ bool SRMCore::initReam() noexcept
             i++;
     }
 
+    // The GPU that renders (Ream's main device): the one set with CZ_SRM_MAIN_DEVICE (its DRM node, e.g.
+    // "card1" or "/dev/dri/card1", or PCI address, e.g. "0000:01:00.0"), else the boot display's
+    // (boot_vga, usually the integrated one)
     SRMDevice *bestDev { nullptr };
 
-    for (auto *dev : devices())
+    if (const char *env { getenv("CZ_SRM_MAIN_DEVICE") }; env && env[0])
     {
-        if (dev->isBootVGA())
-            bestDev = dev;
+        const std::string wanted { env };
+
+        for (auto *dev : devices())
+        {
+            std::error_code ec;
+            const auto pci { std::filesystem::read_symlink(std::filesystem::path("/sys/class/drm") / dev->nodeName() / "device", ec).filename().string() };
+
+            if (wanted == dev->nodePath() || wanted == dev->nodeName() || (!ec && wanted == pci))
+            {
+                bestDev = dev;
+                SRMLog(CZInfo, "Main device set with CZ_SRM_MAIN_DEVICE: {}.", dev->nodePath());
+                break;
+            }
+        }
+
+        if (!bestDev)
+            SRMLog(CZWarning, CZLN, "No device matches CZ_SRM_MAIN_DEVICE={}: using the boot display's.", wanted);
     }
+
+    if (!bestDev)
+        for (auto *dev : devices())
+            if (dev->isBootVGA())
+                bestDev = dev;
 
     if (bestDev)
         m_ream->overrideMainDevice(bestDev->reamDevice());

@@ -63,6 +63,12 @@ Where N can be 2 = Double or 3 = Triple buffering.
 
 > Triple buffering can provide a smoother experience by allowing a new frame to be rendered while a page flip is pending. However, it consumes more memory and power and can introduce some latency.
 
+## Main Device
+
+With more than one GPU, the one that renders (composites) is the boot display's (boot_vga, usually the integrated one on laptops). To choose another one, set its DRM node or PCI address:
+
+**CZ_SRM_MAIN_DEVICE**=card1 (or /dev/dri/card1, or 0000:01:00.0)
+
 ## Direct Scanout
 
 Presenting buffers directly on the primary plane is allowed by default (see `SRMConnector::setScanout()`). This allows, for example, compositors to present fullscreen application windows without copying them.

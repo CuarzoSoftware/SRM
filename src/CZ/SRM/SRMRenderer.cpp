@@ -10,6 +10,8 @@
 #include <CZ/SRM/SRMCore.h>
 #include <CZ/SRM/SRMAtomicRequest.h>
 
+#include <CZ/Core/Utils/CZThread.h>
+
 #include <CZ/Ream/RImage.h>
 #include <CZ/Ream/RSurface.h>
 #include <CZ/Ream/RSync.h>
@@ -192,6 +194,10 @@ bool SRMRenderer::startRenderThread() noexcept
 
         logInfo();
 
+        // A busy system shouldn't make the screen drop frames
+        CZThread::RequestHighPriority();
+        bool firstFrame { true };
+
         initPromise.set_value(true);
 
         // Render loop
@@ -262,6 +268,13 @@ bool SRMRenderer::startRenderThread() noexcept
                 rendering = true;
                 rendRender();
                 rendering = false;
+
+                // The graphics driver's thread may have just been created, with the GL context
+                if (firstFrame)
+                {
+                    firstFrame = false;
+                    CZThread::RequestHighPriority();
+                }
 
                 // A buffer accepted by setScanout(): presented instead of the swapchain image,
                 // which wasn't used (the swapchain doesn't advance)

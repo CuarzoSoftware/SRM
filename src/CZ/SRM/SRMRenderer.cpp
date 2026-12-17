@@ -1080,7 +1080,7 @@ void SRMRenderer::commit(std::shared_ptr<RDRMFramebuffer> fb, bool notify, std::
         waitPendingPageFlip(-1);
 
     // Presented directly: reported as zero-copy
-    const CZBitset<CZPresentationTime::Flags> zeroCopy { scanout ? CZPresentationTime::ZeroCopy : 0 };
+    const CZBitset<CZPresentationTime::Flags> zeroCopy { scanout ? CZPresentationTime::ZeroCopy : CZPresentationTime::Flags(0) };
 
     if (device()->clientCaps().Atomic)
     {

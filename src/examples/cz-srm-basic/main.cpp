@@ -127,7 +127,9 @@ static const SRMConnectorInterface ConnIface
         SRMLog(CZError, "Frame {} discarded", paintEventId);
     },
     .resized = [](SRMConnector *, void *) {},
-    .uninitialized = [](SRMConnector *, void *) {}
+    .uninitialized = [](SRMConnector *, void *) {},
+    .scanoutReleased = nullptr,
+    .scanoutFailed = nullptr
 };
 
 int main(void)

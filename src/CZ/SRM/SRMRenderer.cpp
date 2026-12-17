@@ -1,3 +1,4 @@
+#include <cstring>
 #include <CZ/SRM/SRMConnectorInterface.h>
 #include <CZ/SRM/SRMConnectorMode.h>
 #include <CZ/SRM/SRMDevice.h>
@@ -367,7 +368,22 @@ void SRMRenderer::unit() noexcept
         const bool readingScanout { m_onScreenSlot || m_currentSlot || !m_limboSlots.empty() || !frameQueue.empty() };
         auto req { SRMAtomicRequest::Make(device()) };
         atomicReqAppendDisable(req);
-        req->commit(DRM_MODE_ATOMIC_ALLOW_MODESET | (readingScanout ? 0 : DRM_MODE_ATOMIC_NONBLOCK), nullptr, false);
+
+        // Refused, the screen would keep showing its last frame (e.g. a turned off laptop panel
+        // that doesn't go black): blocking (it may have been busy), then the CRTC alone
+        if (req->commit(DRM_MODE_ATOMIC_ALLOW_MODESET | (readingScanout ? 0 : DRM_MODE_ATOMIC_NONBLOCK), nullptr, false) != 0)
+        {
+            req = SRMAtomicRequest::Make(device());
+            atomicReqAppendDisable(req);
+
+            if (const int ret { req->commit(DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr, true) }; ret != 0)
+            {
+                conn->log(CZError, CZLN, "Failed to turn the screen off: {}", strerror(-ret));
+                req = SRMAtomicRequest::Make(device());
+                req->addProperty(crtc->id(), crtc->m_propIDs.ACTIVE, 0);
+                req->commit(DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr, true);
+            }
+        }
     }
     else
     {
@@ -1582,6 +1598,14 @@ void SRMRenderer::atomicReqAppendDisable(std::shared_ptr<SRMAtomicRequest> req) 
     req->addProperty(conn->id(), conn->m_propIDs.CRTC_ID, 0);
     req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.CRTC_ID, 0);
     req->addProperty(primaryPlane->id(), primaryPlane->m_propIDs.FB_ID, 0);
+
+    // The cursor's too: hiding it is only applied with the next frame, and a plane still on a CRTC
+    // that's turned off makes the kernel refuse the whole request
+    if (cursorPlane && cursorAPI == CursorAPI::Atomic)
+    {
+        req->addProperty(cursorPlane->id(), cursorPlane->m_propIDs.CRTC_ID, 0);
+        req->addProperty(cursorPlane->id(), cursorPlane->m_propIDs.FB_ID, 0);
+    }
 }
 
 void SRMRenderer::logInfo() noexcept
